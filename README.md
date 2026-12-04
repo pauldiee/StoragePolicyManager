@@ -4,7 +4,7 @@ A PowerShell utility to export and import vCenter VM Storage Policies (SPBM) —
 
 | Script | Version | Purpose |
 |---|---|---|
-| `Invoke-StoragePolicyManager.ps1` | 1.5.0 | Export / import vCenter storage policies — **vSphere 9 only** |
+| `Invoke-StoragePolicyManager.ps1` | 1.5.1 | Export / import vCenter storage policies — **vSphere 9 only** |
 | `tests/New-SPMTestSet.ps1` | 1.0.1 | Builds, shows and removes a throwaway set of storage policies in a **lab** vCenter |
 | `tests/New-SPMScaleSet.ps1` | 0.1.0 | Builds and removes a large set of storage policies in a **lab** vCenter, to test at scale |
 
@@ -130,12 +130,18 @@ The list is renumbered after every filter and after clearing it, so pick the num
 
 ## Failures and exit codes
 
-A policy that fails to export or import is logged in red as `FAILED …`, with vCenter's own message. The summary is red when something failed, yellow when something was only skipped (the policy already exists, rule parts left out because a capability or tag is missing on the target), green otherwise, and lists every failure.
+A policy that fails to export or import is logged in red as `FAILED …`, with vCenter's own message. The summary is red when something failed, yellow when something was only skipped (the policy already exists, rule parts left out because a capability or tag is missing on the target, a policy not created because no rule is left), green otherwise, and lists every failure.
+
+Rules that can't be resolved on the target (1.5.1, #6):
+
+- A tag or capability that doesn't exist on the target is left out with a warning.
+- A rule set with no rule left is dropped with a warning (`Rule set 1 of 2: no rule left ..., rule set dropped`). The policy is still created with the other rule sets, so it offers fewer alternatives than on the source; it counts as created with parts left out.
+- A policy with no rule left at all is not created: `'<name>' not created: no rule is left ...`. Create the missing tags or capabilities on the target first and import the file again. Before 1.5.1 such a policy failed with SPBM's *"The storage policy cannot have both CommonRule and AnyOfRuleSets null or empty"*.
 
 | Code | Meaning |
 |---|---|
 | 0 | Finished without failures (skips are allowed) |
-| 1 | Something failed: see the red `FAILED` lines and the summary, or the script could not start (PowerCLI, connection, no policy matches `-PolicyName`, `-FilePath` not found) |
+| 1 | Something failed: see the red `FAILED` lines and the summary, or the script could not start (PowerCLI, connection, no policy matches `-PolicyName`, `-FilePath` not found, an Export `-FilePath` that names a file for several policies or doesn't end in `.json`) |
 | 2 | Stopped because a prompt needed console input in an unattended run; the message names the parameters to pass. Save the credential first with one interactive run |
 
 From a scheduled task or another script, start it with `pwsh -Command` rather than `pwsh -File`: with `-File`, `-PolicyName 'a','b'` arrives as one string.
@@ -147,7 +153,7 @@ From a scheduled task or another script, start it with `pwsh -Command` rather th
 | `-vCenterServer` | `string` | *(asked)* | FQDN or IP of the vCenter Server. Left out: the script asks for it and lists the vCenters with a saved credential as numbers (1.4.0) |
 | `-Mode` | `Export\|Import` | *(menu)* | Operation mode; a menu asks when omitted |
 | `-PolicyName` | `string[]` | *(interactive)* | Export: policy names or wildcards — omit to use the interactive picker |
-| `-FilePath` | `string` | Next to script | Export: output directory. Import: a JSON file, a wildcard (every match is imported) or a folder to pick from. Asked after the mode when omitted |
+| `-FilePath` | `string` | Next to script | Export: output directory, or a path ending in `.json` to write one policy to that file (1.5.1; with several policies selected the script stops). Import: a JSON file, a wildcard (every match is imported) or a folder to pick from. Asked after the mode when omitted |
 | `-NewPolicyName` | `string` | *(from file)* | Rename the policy on import (single file only) |
 | `-LogDirectory` | `string` | `Logs\` next to script | Where the log file goes |
 | `-CredentialPath` | `string` | Next to script | Path to the encrypted credential file |
@@ -193,8 +199,8 @@ Suggested run: Create on the source, Tags on the target, Export each policy with
 Lab findings (vCenter 8.0.3 build 25600417 to 9.1.1 build 25784172, 2026-11-16, clean `pwsh -NoProfile`):
 
 - Four of five policies imported with the same rule sets, the vSAN ones and the two-rule-set policy included.
-- The Bronze policy reports the missing tag (*"not found — skipped"*) and then fails with SPBM's *"The storage policy cannot have both CommonRule and AnyOfRuleSets null or empty"* (#6).
-- For Export, `-FilePath` is a folder; a file name is ignored and the file lands next to the script (#6).
+- The Bronze policy reports the missing tag (*"not found — skipped"*) and then failed with SPBM's *"The storage policy cannot have both CommonRule and AnyOfRuleSets null or empty"*. Since 1.5.1 it is reported as not created, no rule left (#6).
+- For Export, a `-FilePath` with a file name was ignored and the file landed next to the script. Since 1.5.1 a `.json` path is used for a single policy and refused otherwise (#6).
 
 `tests/New-SPMScaleSet.ps1` builds a large set for scale tests: a tag category `SPM-S-Tier` with 20 tags and 150 policies (`-PolicyCount`) that take turns between tag rules (one to three rule sets), vSAN rules (failures to tolerate, stripe width, object space reservation, force provisioning) and a vSAN rule plus a tag rule in one rule set. `-Mode Tags` creates only the tags (for an import target), `-Mode Remove` cleans up. Scale on VCF 9.1.1 (2026-11-19): 150 policies exported in 4 s and imported in about 80 s, and a re-export after the import was identical. Test cases: `tests/TESTPLAN.md`.
 

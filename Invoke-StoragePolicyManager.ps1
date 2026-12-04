@@ -8,7 +8,9 @@
 
     Supports capability-based rules (vSAN, vVols, etc.) and tag-based rules.
     On import, capabilities and tags are resolved against the target vCenter;
-    any that cannot be found are reported and skipped.
+    any that cannot be found are reported and skipped. A rule set with no
+    rule left is dropped with a warning; a policy with no rule left at all is
+    not created and is reported as such (counted as a skip, not a failure).
 
     Credentials are encrypted and saved as <hostname>.cred next to the script
     using Export-Clixml (DPAPI-protected, tied to the current Windows user).
@@ -29,7 +31,11 @@
 
 .PARAMETER FilePath
     Path to a JSON file, a wildcard, or a directory.
-    - Export: output directory. Defaults to the script directory.
+    - Export: output directory (an existing folder, or a path without an
+      extension, which is created). Defaults to the script directory. A path
+      ending in .json writes that one file, for a single policy only; with
+      several policies selected, or another extension, the script stops with
+      exit code 1.
     - Import: a JSON file, a wildcard (every matching file is imported), or a
       directory to pick files from.
     Without -FilePath an interactive run asks for the folder after the mode:
@@ -96,12 +102,28 @@
 .NOTES
     Author   : Paul van Dieen
     Blog     : https://www.hollebollevsan.nl
-    Version  : 1.5.0
+    Version  : 1.5.1
     Requires : PowerShell 7.4+, VCF.PowerCLI 9.0+ (or VMware.PowerCLI 13+)
     Tested   : vSphere 9
 #>
 
 <# CHANGELOG
+    v1.5.1  2026-12-04  Paul van Dieen
+        - Import (#6): a policy with no rule left on the target (every tag or
+          capability missing) is no longer sent to vCenter, which refused it
+          with SPBM's bare "cannot have both CommonRule and AnyOfRuleSets
+          null or empty". The script now says "'<name>' not created: no rule
+          is left ..." and counts it in the summary as not created (a skip,
+          yellow), not as a failure. Also in -DryRun ("would not be created")
+        - Import (#6): a rule set whose rules were all left out is dropped
+          with a warning naming the rule set ("Rule set 2 of 3: no rule left,
+          rule set dropped"); the policy counts as created with parts left out
+        - Export (#6): -FilePath ending in .json writes that file when one
+          policy is exported (it was ignored without a word and the file
+          landed next to the script). With several policies, or another
+          extension, the script stops with a clear message and exit code 1
+        - Duplicate Get-BackupCount function removed
+
     v1.5.0  2026-11-27  Paul van Dieen
         - -DryRun for Import (#16, W30): the rules are built as in a real
           import (so the rule parts that would be left out show), then a
@@ -221,7 +243,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$scriptVersion = '1.5.0'
+$scriptVersion = '1.5.1'
 $scriptAuthor  = 'Paul van Dieen'
 $scriptBlogUrl = 'https://www.hollebollevsan.nl'
 $scriptDir     = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
@@ -766,11 +788,6 @@ function Get-BackupCount {
     return @(Get-ChildItem -Path $Path -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
 }
 
-function Get-BackupCount {
-    param([string]$Path)
-    return @(Get-ChildItem -Path $Path -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
-}
-
 if (-not $FilePath -and -not ($Mode -eq 'Export' -and $PolicyName.Count -gt 0)) {
     $folder    = $scriptDir
     $canBrowse = Test-FolderDialogAvailable
@@ -977,14 +994,22 @@ function Build-PolicyRule {
 # =============================================================================
 if ($Mode -eq 'Export') {
     Write-Log '--- EXPORT MODE ---'
-    # -FilePath: a folder (existing, or a path without extension), or one file
-    # when a single policy is exported; the script folder otherwise (as before)
-    $outDir = if ($FilePath -and (Test-Path $FilePath -PathType Container)) {
-        $FilePath
-    } elseif ($FilePath -and -not [System.IO.Path]::GetExtension($FilePath)) {
-        $FilePath
-    } else {
+    # -FilePath: a folder (existing, or a path without extension), or one .json
+    # file when a single policy is exported; the script folder without it.
+    # A file name used to be ignored without a word (#6)
+    $outFile = $null
+    $outDir = if (-not $FilePath) {
         $scriptDir
+    } elseif ((Test-Path $FilePath -PathType Container) -or -not [System.IO.Path]::GetExtension($FilePath)) {
+        $FilePath
+    } elseif ([System.IO.Path]::GetExtension($FilePath) -eq '.json') {
+        $outFile = $FilePath
+        $parent  = Split-Path -Path $FilePath -Parent
+        if ($parent) { $parent } else { (Get-Location).Path }
+    } else {
+        Write-Log "-FilePath for Export is a folder, or one .json file for a single policy: $FilePath" -Level ERROR
+        Disconnect-VIServer -Server $viConn -Confirm:$false -ErrorAction SilentlyContinue
+        exit 1
     }
     $all = @(Get-SpbmStoragePolicy -Server $viConn -ErrorAction Stop | Sort-Object Name)
     $items = @($all | ForEach-Object {
@@ -1009,6 +1034,11 @@ if ($Mode -eq 'Export') {
         $choices = @(Select-MultipleItems -Items $items -DisplayProperty 'Label' -NameProperty 'Name' -Title 'Policies on this vCenter: select the ones to EXPORT')
     }
 
+    if ($outFile -and $choices.Count -gt 1) {
+        Write-Log "-FilePath names one file ($outFile), but $($choices.Count) policies are selected. Give a folder instead, or export one policy." -Level ERROR
+        Disconnect-VIServer -Server $viConn -Confirm:$false -ErrorAction SilentlyContinue
+        exit 1
+    }
     if ($choices.Count -gt 0) {
         if (-not (Test-Path -Path $outDir)) { $null = New-Item -ItemType Directory -Path $outDir -Force }
         $exportOk = 0
@@ -1052,9 +1082,9 @@ if ($Mode -eq 'Export') {
                 }
 
                 $safeName = $policy.Name -replace '[^\w\-]', '_'
-                $outFile  = Join-Path $outDir "$safeName.json"
-                $export | ConvertTo-Json -Depth 10 | Out-File -FilePath $outFile -Encoding UTF8
-                Write-Log "Exported '$($policy.Name)', $($exportRuleSets.Count) rule set(s), to: $outFile" -Level SUCCESS
+                $target   = if ($outFile) { $outFile } else { Join-Path $outDir "$safeName.json" }
+                $export | ConvertTo-Json -Depth 10 | Out-File -FilePath $target -Encoding UTF8
+                Write-Log "Exported '$($policy.Name)', $($exportRuleSets.Count) rule set(s), to: $target" -Level SUCCESS
                 $exportOk++
             } catch {
                 Add-RunFailure -Action 'Export' -Name $policy.Name -Reason (Get-FailReason $_)
@@ -1113,7 +1143,7 @@ if ($Mode -eq 'Import') {
         $allCaps = @(Get-SpbmCapability -Server $viConn -ErrorAction SilentlyContinue)
         Write-Log "$($allCaps.Count) capabilities loaded."
         $script:RuleSkips = 0
-        $created = 0; $skipped = 0; $partial = 0
+        $created = 0; $skipped = 0; $partial = 0; $noRules = 0
         $no = 0
         foreach ($file in $files) {
             $no++
@@ -1136,8 +1166,12 @@ if ($Mode -eq 'Import') {
                 $ruleSets    = [System.Collections.Generic.List[object]]::new()
                 $commonRules = [System.Collections.Generic.List[object]]::new()
 
-                # Build rule sets with Build-PolicyRule (defined at script level)
+                # Build rule sets with Build-PolicyRule (defined at script level).
+                # A rule set whose rules were all left out is dropped with a
+                # warning: the policy then offers fewer alternatives (#6)
+                $rsNo = 0
                 foreach ($rsData in @($import.RuleSets)) {
+                    $rsNo++
                     $rules = [System.Collections.Generic.List[object]]::new()
                     foreach ($ruleData in @($rsData.Rules)) {
                         $rule = Build-PolicyRule -RuleData $ruleData -AllCaps $allCaps -ViConn $viConn
@@ -1145,6 +1179,9 @@ if ($Mode -eq 'Import') {
                     }
                     if ($rules.Count -gt 0) {
                         $ruleSets.Add((New-SpbmRuleSet -AllOfRules $rules.ToArray() -ErrorAction Stop))
+                    } else {
+                        $script:RuleSkips++
+                        Write-Log "  Rule set $rsNo of $(@($import.RuleSets).Count): no rule left (see the warnings above), rule set dropped." -Level WARNING
                     }
                 }
 
@@ -1154,6 +1191,16 @@ if ($Mode -eq 'Import') {
                         $rule = Build-PolicyRule -RuleData $ruleData -AllCaps $allCaps -ViConn $viConn
                         if ($null -ne $rule) { $commonRules.Add($rule) }
                     }
+                }
+
+                # Nothing left to create: SPBM would refuse it with "cannot have
+                # both CommonRule and AnyOfRuleSets null or empty" (#6). Report it
+                # and count it as not created instead of a failure
+                if ($ruleSets.Count -eq 0 -and $commonRules.Count -eq 0) {
+                    $nc = if ($DryRun) { "[DryRun] '$targetName' would not be created" } else { "'$targetName' not created" }
+                    Write-Log "${nc}: no rule is left (see the warnings above). Create the missing tags or capabilities on this vCenter first, then import the file again." -Level WARNING
+                    $noRules++
+                    continue
                 }
 
                 # Create the policy
@@ -1192,8 +1239,8 @@ if ($Mode -eq 'Import') {
         $importFail = @($script:RunFailures | Where-Object { $_.Action -eq 'Import' }).Count
         $wb = if ($DryRun) { 'would be ' } else { '' }
         $head = if ($DryRun) { 'Dry run complete' } else { 'Import complete' }
-        Write-RunSummary -Line "${head}: $created policy(s) ${wb}created ($partial with parts left out), $skipped skipped (already exists), $importFail failed." `
-            -Failed $importFail -Skipped ($skipped + $partial) -Actions 'Import'
+        Write-RunSummary -Line "${head}: $created policy(s) ${wb}created ($partial with parts left out), $skipped skipped (already exists), $noRules $(if ($DryRun) { 'would not be created' } else { 'not created' }) (no rule left), $importFail failed." `
+            -Failed $importFail -Skipped ($skipped + $partial + $noRules) -Actions 'Import'
         if ($DryRun) { Write-Log 'Dry run: nothing was changed.' -Level WARNING }
     }
 }

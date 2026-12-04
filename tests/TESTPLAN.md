@@ -25,7 +25,7 @@ addresses live outside this repository.
 
 | # | Lab | Steps | Expected | Result |
 |---|---|---|---|---|
-| F1 | L8 to LA | Create on L8, Tags on LA, Export each policy, Import on LA, Show on both, Remove on both | Four of five policies with the same rule sets; Bronze reports the missing tag | 2026-11-16: four of five **pass**; Bronze fails with SPBM's *"cannot have both CommonRule and AnyOfRuleSets null or empty"* (#6, open) |
+| F1 | L8 to LA | Create on L8, Tags on LA, Export each policy, Import on LA, Show on both, Remove on both | Four of five policies with the same rule sets; Bronze reports the missing tag | 2026-11-16: four of five **pass**; Bronze fails with SPBM's *"cannot have both CommonRule and AnyOfRuleSets null or empty"* (#6; fixed in 1.5.1, see R1-R4 below; F1 itself not rerun) |
 
 ### B. Scale (New-SPMScaleSet.ps1)
 
@@ -60,7 +60,19 @@ The home vCenter (.65) was off during a first run: picking it gave "Failed to co
 | D4 | `-Mode Export -DryRun` | **pass**: "[WARN] -DryRun only applies in Import mode and will be ignored." |
 | D5 | Check afterwards | **pass**: "No policy matches 'SPM-DryRun-Test'" |
 
-Not covered: a dry run with rule parts left out (no export with unknown capabilities or tags at hand); the rules are built the same way as in a real import, so the warnings come from the same code.
+Not covered then: a dry run with rule parts left out; covered by R2 and R3 below (1.5.1).
+
+**1.5.1 (#6), 2026-12-04, lab B (vCenter 9.0.2):** read-only. Export of one policy, then two hand-made files: `SPM-T-NoRule` (one rule set, only a tag `SPM-T-Missing/Nope` that doesn't exist) and `SPM-T-Mixed` (that rule set plus the real rule set of the exported policy).
+
+| # | Steps | Result |
+|---|---|---|
+| E1 | Export `-PolicyName 'vSAN Stretched ESA Default Policy - RAID6' -FilePath <folder>\one.json` | **pass**: "Exported ... to: <folder>\one.json", exit 0 |
+| E2 | Export `-PolicyName 'vSAN*' -FilePath <folder>\many.json` (6 match) | **pass**: ERROR "-FilePath names one file (...), but 6 policies are selected. Give a folder instead, or export one policy.", exit 1, no file |
+| E3 | Export `-FilePath <folder>\x.txt` | **pass**: ERROR "-FilePath for Export is a folder, or one .json file for a single policy", exit 1 |
+| R1 | Import `SPM-T-NoRule` (real run) | **pass**: tag not found, "Rule set 1 of 1: no rule left ..., rule set dropped", "'SPM-T-NoRule' not created: no rule is left ...", summary "1 not created (no rule left), 0 failed" (yellow), exit 0 |
+| R2 | Same with `-DryRun` | **pass**: "[DryRun] 'SPM-T-NoRule' would not be created ...", "1 would not be created (no rule left)", exit 0 |
+| R3 | Import `SPM-T-Mixed` with `-DryRun` | **pass**: "Rule set 1 of 2: no rule left ..., rule set dropped", "[DryRun] Would create 'SPM-T-Mixed' with 1 rule set(s), 2 rule part(s) left out", exit 0 |
+| R4 | Check afterwards: Export `-PolicyName 'SPM-T-*'` | **pass**: "No policy matches", nothing created on lab B |
 
 ## Open points
 
