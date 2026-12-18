@@ -211,3 +211,7 @@ Credentials are encrypted and saved as `<hostname>.cred` next to the script usin
 ## Author
 
 Paul van Dieen — [hollebollevsan.nl](https://www.hollebollevsan.nl)
+
+## License
+
+MIT, see [LICENSE](LICENSE). Copyright (c) 2026 Paul van Dieen.
